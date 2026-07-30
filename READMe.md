@@ -1,63 +1,53 @@
-# Hệ thống Microservices: Order & Inventory
+# Bài kiểm tra Microservices - Order & Inventory
 
-## 1. Sơ đồ kiến trúc
+## Kiến trúc hệ thống
 
 ```
-                         ┌─────────────────────┐
-                         │   Eureka Server      │
-                         │   (localhost:8761)   │
-                         └──────────▲───────────┘
-                    đăng ký/heartbeat│ tra cứu danh bạ
-                    ┌───────────────┼───────────────────┐
-                    │               │                   │
-          ┌─────────▼───────┐       │        ┌──────────▼─────────┐
-          │  Order Service  │       │        │  Inventory Service │
-          │   (port 8081)   │◄──────┴───────►│    (port 8082)     │
-          │    order_db     │  OpenFeign     │    inventory_db     │
-          └─────────▲───────┘  (qua Service ID) └───────▲──────────┘
-                    │                                    │
-                    └───────────────┬────────────────────┘
-                                     │
-                     ┌───────────────▼────────────┐
-        request      │        API Gateway         │
-   Client ─────────► │        (port 8080)         │
-                     │  /api/orders/**    -> lb://order-service
-                     │  /api/inventory/** -> lb://inventory-service
-                     │  Global Filter (log request)
-                     └────────────────────────────┘
+                    Eureka Server (8761)
+                    /          |          \
+            đăng ký/     tra danh bạ    đăng ký/
+            heartbeat        |         heartbeat
+                /             |             \
+      Order Service      API Gateway    Inventory Service
+      (8081, order_db)   (8080)         (8082, inventory_db)
+            \                                  /
+             \-------- OpenFeign gọi qua --------/
+                      Service ID (order-service,
+                        inventory-service)
 ```
 
-Luồng đặt hàng: Client -> API Gateway (8080) -> Order Service (8081) -> Feign gọi sang Inventory Service (8082) kiểm tra tồn kho -> trả kết quả về client.
+Client gọi vào Gateway (8080) -> Gateway route theo path (/api/orders/** và /api/inventory/**) sang 2 service -> khi tạo order thì Order Service gọi Feign sang Inventory Service để check tồn kho trước -> trả kết quả về client.
 
-## 2. Trả lời câu hỏi phân tích
+Gateway có 1 Global Filter để log lại Time, Method, URI của mỗi request đi qua.
 
-**Câu 1: Service Discovery là gì? Vì sao Gateway không nên gọi thẳng IP/Port?**
+## Câu 1: Service Discovery là gì, sao Gateway không nên gọi thẳng IP:Port
 
-Service Discovery là cơ chế mỗi service tự đăng ký thông tin (tên, IP, port) vào Eureka Server khi khởi động, và định kỳ gửi heartbeat để xác nhận còn hoạt động. Nơi cần gọi sang service khác chỉ cần biết tên service (Service ID), Eureka sẽ trả về địa chỉ instance đang chạy.
+Service Discovery đơn giản là mỗi service tự đăng ký vào Eureka lúc start (tên, ip, port), rồi cứ tầm 30s gửi heartbeat để báo còn sống. Muốn gọi service khác thì chỉ cần biết tên (service-id) là Eureka trả về địa chỉ đang chạy, không cần biết IP thật.
 
-Gateway không nên hard-code IP/Port vì:
-- IP/Port có thể đổi bất cứ lúc nào khi container restart hoặc deploy lại.
-- Không hỗ trợ chạy nhiều instance song song để chia tải.
-- Gateway phải sửa cấu hình mỗi khi hạ tầng thay đổi, gây khó bảo trì.
-- Không tự loại được instance đã chết, dễ forward nhầm request tới địa chỉ không còn hoạt động.
+Nếu Gateway ghi cứng IP thì:
+- Container restart là đổi IP, config cũ hỏng ngay.
+- Chạy nhiều bản (instance) của 1 service thì không biết ghi IP nào, còn dùng tên service qua Eureka thì tự load balance được hết.
+- Hạ tầng đổi là phải sửa code Gateway, bất tiện.
+- Instance chết mà Gateway không biết, cứ forward request vào chỗ chết -> lỗi cho client.
 
-**Câu 2: Nếu request tăng đột biến, làm sao scale Order Service mà không sửa Gateway?**
+## Câu 2: Traffic tăng đột biến thì scale Order Service sao mà không sửa Gateway
 
-Do Gateway route theo tên logic `lb://order-service` chứ không phải địa chỉ cụ thể, việc scale gồm các bước:
-1. Chạy thêm các instance mới của Order Service (cổng khác hoặc container khác), giữ nguyên `spring.application.name: order-service`.
-2. Các instance mới tự đăng ký vào Eureka dưới cùng tên service.
-3. Spring Cloud LoadBalancer ở Gateway tự nhận danh sách instance mới và phân phối request theo round-robin, không cần sửa route hay restart Gateway.
-4. Trong môi trường thực tế có thể tự động hóa bằng Horizontal Pod Autoscaler (Kubernetes) hoặc scale replicas (Docker Swarm).
+Gateway đang route bằng tên service (lb://order-service) chứ không phải IP nên không cần đụng gì tới Gateway hết:
 
-**Câu 3: So sánh OpenFeign (đồng bộ) và Kafka (bất đồng bộ)**
+1. Start thêm vài bản Order Service ở port khác (8083, 8084,...), giữ nguyên application name là order-service.
+2. Mấy bản mới tự đăng ký vào Eureka, gộp chung danh sách với bản cũ.
+3. Load balancer ở Gateway tự thấy danh sách mới và chia request cho tất cả các bản đang chạy, không cần sửa config hay restart Gateway.
 
-| Tiêu chí     | OpenFeign (đồng bộ)                                  | Kafka (bất đồng bộ) |
-|--------------|------------------------------------------------------|---|
-| Cơ chế       | Gọi HTTP trực tiếp, chờ response                     | Gửi event vào topic, không chờ |
-| Độ trễ       | Thấp nếu bên nhận phản hồi nhanh                     | Có độ trễ qua broker |
-| Độ phụ thuộc | Phải đảm bảo service còn lại đang mở                 | Lỏng, chỉ cần broker hoạt động |
-| Chịu lỗi     | Service down thì lỗi ngay, cần Retry/Circuit Breaker | Service down tạm thời không mất dữ liệu, tự xử lý khi phục hồi |
-| Độ phức tạp  | Đơn giản, dễ debug                                   | Cần hạ tầng Kafka, xử lý producer/consumer phức tạp hơn |
-| Phù hợp      | Cần biết kết quả ngay trong request                  | Tác vụ không cần phản hồi tức thì (log, thông báo...) |
+Nói chung cứ chạy thêm instance, đặt tên service giống nhau là Gateway tự nhận và chia tải, không phải đụng gì tới cấu hình cũ.
 
-**Kết luận:** API `POST /api/orders` cần biết ngay tồn kho có đủ hay không để trả kết quả cho client, nên chọn OpenFeign (đồng bộ) là phù hợp. Kafka sẽ hữu ích hơn nếu mở rộng thêm các tác vụ nền không yêu cầu phản hồi tức thời (ví dụ event `OrderCreated` cho service thông báo, thống kê).
+## Câu 3: OpenFeign (đồng bộ) vs Kafka (bất đồng bộ)
+
+| Tiêu chí | OpenFeign (đồng bộ) | Kafka (bất đồng bộ) |
+|---|---|---|
+| Cách hoạt động | Order gọi thẳng HTTP sang Inventory, chờ trả lời mới đi tiếp | Order bắn event vào Kafka rồi thôi, không chờ, Inventory tự nghe rồi xử lý sau |
+| Tốc độ | Nhanh, có kết quả ngay trong request | Có độ trễ vì phải qua trung gian |
+| Phụ thuộc nhau | Chặt, Inventory phải đang chạy thì Order mới gọi được | Lỏng hơn, Order không cần biết Inventory có sống hay không |
+| Lỗi khi service down | Inventory down là Order lỗi/timeout luôn | Inventory down tạm thì event vẫn còn trong hàng đợi, lúc sống lại xử lý tiếp, không mất |
+| Độ khó khi làm | Đơn giản, giống gọi API bình thường | Phức tạp hơn, phải setup thêm hàng đợi, code 2 chiều gửi-nhận |
+
+Bài này lúc tạo order cần biết ngay tồn kho đủ hay không để trả lời client luôn trong 1 lần gọi, nên dùng Feign hợp lý hơn. Kafka sẽ hợp hơn cho mấy việc không cần trả lời ngay kiểu gửi thông báo, ghi log sau khi order tạo xong.
